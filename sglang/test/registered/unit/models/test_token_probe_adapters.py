@@ -159,6 +159,10 @@ def test_glm_capture_keeps_aux_states_and_bypasses_tbo(mhc):
 
 @pytest.mark.parametrize("architecture", [
     "Qwen4ExpForConditionalGeneration", "Glm5NextForConditionalGeneration",
+    "Qwen3ForCausalLM", "LlamaForCausalLM",
+    "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration",
+    "Gemma4ForConditionalGeneration", "GptOssForCausalLM", "GlmMoeDsaForCausalLM",
+    "HYV3ForCausalLM", "MiniMaxM2ForCausalLM", "Step3p7ForConditionalGeneration",
 ])
 def test_new_architectures_validate(monkeypatch, architecture):
     from sglang.srt.arg_groups import token_probe_hook as hook
@@ -174,3 +178,20 @@ def test_new_architectures_validate(monkeypatch, architecture):
     cfg.speculative_algorithm = "EAGLE"
     with pytest.raises(ValueError, match="non-speculative"):
         hook.validate_token_probe(cfg)
+
+
+def test_dense_probe_and_aux_capture_share_a_layer_input():
+    from sglang.srt.models.token_probe import TokenProbe
+
+    tapped = []
+    aux = []
+    probe = NS(tap_slots={2: 0}, capture=lambda **kwargs: tapped.append(kwargs))
+    value = torch.tensor([[1.0, 2.0]])
+
+    def capture_aux(value, *, owned=False):
+        aux.append((value, owned))
+
+    assert TokenProbe.layer_input_capture(probe, 1, capture_aux) is capture_aux
+    TokenProbe.layer_input_capture(probe, 2, capture_aux)(value, owned=True)
+    assert tapped == [dict(layer_id=2, hidden_states=value, residual=None)]
+    assert aux == [(value, True)]

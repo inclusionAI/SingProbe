@@ -208,9 +208,13 @@ class Qwen3_5ForCausalLM(nn.Module):
 
         if get_embedding and self.pooler is not None:
             return self.pooler(hidden_states, forward_batch)
-        return self.logits_processor(
+        output = self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
+        probe = getattr(self.model, "token_probe", None)
+        if probe is not None and probe.enabled:
+            output.token_probe_scores = probe.last_scores
+        return output
 
     def _pointer_adapter(self) -> dict:
         """LoRA factors of a Kev LoRA checkpoint by backbone module, none for full weights."""

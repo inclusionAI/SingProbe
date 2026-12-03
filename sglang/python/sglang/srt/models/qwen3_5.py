@@ -128,6 +128,7 @@ from sglang.srt.models.utils import (
     fused_qk_gemma_rmsnorm,
     fused_qk_gemma_rmsnorm_with_gate,
 )
+from sglang.srt.models.token_probe import TokenProbe
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -1207,6 +1208,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
+            capture=kwargs.get("probe_capture"),
             capture_gathered=kwargs.get("captured_last_layer_outputs", None),
         )
 
@@ -1655,6 +1657,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
+            capture=kwargs.get("probe_capture"),
             capture_gathered=captured_last_layer_outputs,
         )
 
@@ -1860,6 +1863,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             self.norm = PPMissingLayer()
 
         self.layers_to_capture = []
+        self.token_probe = TokenProbe(config)
 
     def _build_embed_tokens(self, config: Qwen3_5TextConfig) -> nn.Module:
         """Embedding sharding hook for models reusing this backbone."""
@@ -1937,6 +1941,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
+        probe_forward = self.token_probe.begin_forward(forward_batch, hidden_states)
         aux_hidden_states = AuxHiddenStateList()
         # Pass through decoder layers
         for layer_idx in range(self.start_layer, self.end_layer):
@@ -1948,6 +1953,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                     positions=positions,
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
+                    probe_capture=self.token_probe.layer_input_capture(layer_idx),
                     captured_last_layer_outputs=aux_hidden_states
                     if getattr(layer, "_is_layer_to_capture", False)
                     else None,
@@ -1966,6 +1972,8 @@ class Qwen3_5ForCausalLM(nn.Module):
                     input_deepstack_embeds[:, sep : sep + self.hidden_size],
                 )
 
+        if probe_forward:
+            self.token_probe.finish()
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
 

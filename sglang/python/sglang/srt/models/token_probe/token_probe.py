@@ -390,6 +390,18 @@ class TokenProbe(nn.Module):
         """
         return all(start <= layer_id < end for layer_id in self.tap_slots)
 
+    def layer_input_capture(self, layer_id: int, aux_capture=None):
+        """Tap the completed input residual and preserve any auxiliary capture."""
+        if layer_id not in self.tap_slots:
+            return aux_capture
+
+        def capture(value, *, owned=False):
+            self.capture(layer_id=layer_id, hidden_states=value, residual=None)
+            if aux_capture is not None:
+                aux_capture(value, owned=owned)
+
+        return capture
+
     def _canonicalize_hyper_connection_state(
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:

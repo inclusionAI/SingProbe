@@ -29,62 +29,56 @@ SGLang is an open-source inference framework for large language, vision-language
 
 ## Token-probe inference
 
-This SingProbe build of SGLang can return safety scores during generation or save the input features of selected decoder layers. Run the examples below from **this directory** (`sglang/` in the SingProbe repository). In a Linux CUDA environment with Python 3.12 and a Rust toolchain, install this checkout with `python -m pip install ./python`.
+SingProbe adds per-token scores and hidden-state capture to SGLang. Run the commands below from the `sglang/` directory.
 
-| Base model | Identity example (zero-based layers) | Feature width per token | Identity launcher |
-| --- | --- | ---: | --- |
-| DeepSeek-V4.1-Flash-1017 | [0, 14, 39] | 15360 | [launch_identity.sh](scripts/token_probe/launch_identity.sh) |
-| Ling-3.1-flash-1019 | [0, 35, 71] | 12288 | [launch_ling_identity.sh](scripts/token_probe/launch_ling_identity.sh) |
-| Qwen3.8-Flash-Next | [15, 31, 47] | 7680 | [launch_qwen38_identity.sh](scripts/token_probe/launch_qwen38_identity.sh) |
-| GLM-5.3-Flash | [14, 29, 43] | 12288 | [launch_glm53_identity.sh](scripts/token_probe/launch_glm53_identity.sh) |
+| Family | Supported base models |
+| --- | --- |
+| DeepSeek | DeepSeek-V4.1-Flash-1017, DeepSeek-V4-Flash-0731 |
+| Ling | Ling-3.1-flash-1019, Ling-3.0-tiny, Ling-3.0-flash |
+| Qwen3 | Qwen3.8-Flash-Next, Qwen3-0.6B, Qwen3-4B-Instruct-2507, Qwen3-8B, Qwen3.5-0.8B, Qwen3.5-2B, Qwen3.5-4B, Qwen3.5-9B, Qwen3.5-27B, Qwen3.5-35B-A3B, Qwen3.5-122B-A10B, Qwen3.5-397B-A17B, Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.8-27B |
+| Llama | Llama-3.2-1B-Instruct, Llama-3.1-8B-Instruct |
+| gemma | gemma-4-26B-A4B-it, gemma-4-31B-it, gemma-4-E4B-it |
+| gpt-oss | gpt-oss-20b, gpt-oss-120b |
+| GLM | GLM-5.3-Flash, GLM-5.2, GLM-5.3 |
+| Hy | Hy3 |
+| MiniMax | MiniMax-M2.7 |
+| Step | Step-3.7-Flash |
 
 ### Serve a trained probe
 
-Set `MODEL_PATH` to the base model used for training and `PROBE_CKPT` to the matching exported probe directory containing `config.json` and `model.safetensors`. The eight-GPU example below uses the checkpoint's layer IDs.
-
-For Qwen3.8-Flash-Next and GLM-5.3-Flash, set `CHUNK_SIZE=-1` and use non-speculative decoding. For Qwen, also export `SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV=0`.
+Install this checkout and download the probe that matches your local base model. This example uses Qwen3-0.6B. Other checkpoints are in the [SingProbe model collection](https://huggingface.co/collections/inclusionAI/singprobe-6a913584c4d7de5b5ee8b95f).
 
 ```bash
-export MODEL_PATH=/path/to/base-model
-export PROBE_CKPT=/path/to/matching-singprobe
+python -m pip install ./python
+export MODEL_PATH=/path/to/Qwen3-0.6B
+export PROBE_PATH=/path/to/Qwen3-0.6B-singprobe
+hf download inclusionAI/Qwen3-0.6B-singprobe --local-dir "$PROBE_PATH"
+
 unset SGLANG_TOKEN_PROBE_SAVE_DIR
-python -m sglang.launch_server \
-  --model-path "$MODEL_PATH" --probe-ckpt "$PROBE_CKPT" --trust-remote-code \
-  --tp-size 8 --ep-size 8 --chunked-prefill-size "${CHUNK_SIZE:-1024}" \
-  --context-length 16384 --max-prefill-tokens 8192 --max-total-tokens 32768 \
-  --max-running-requests 4 --mem-fraction-static 0.85 \
-  --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled \
-  --host 127.0.0.1 --port 31080
+python -m sglang.launch_server --model-path "$MODEL_PATH" --probe-ckpt "$PROBE_PATH" \
+  --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled --port 31080
 ```
 
-From another terminal, send a request. The JSON response contains one row per generated token in `meta_info.token_probe_probs`. For the standard 10-output SingProbe heads, the first eight scores cover query intent, followed by response unsafety and hallucination risk.
+Send a request from another terminal:
 
 ```bash
-curl -fsS http://127.0.0.1:31080/generate \
-  -H 'Content-Type: application/json' \
+curl -fsS http://127.0.0.1:31080/generate -H 'Content-Type: application/json' \
   -d '{"text":"The capital of France is","sampling_params":{"temperature":0,"max_new_tokens":8}}'
 ```
 
-### Dump hidden states with an Identity probe
+`meta_info.token_probe_probs` contains one score dictionary per generated token. The ten outputs cover query intent (`label_0`–`label_7`), response unsafety (`label_8`), and hallucination risk (`label_9`).
 
-Choose the Identity launcher from the table for your base model. The example below starts a separate DeepSeek server. Use a dedicated scratch directory for `PROBE_CKPT` because the launcher writes an Identity `config.json` there. To extract features for a specific training run, set `LAYER_IDS` to the JSON list of layer IDs in its training config.
+### Dump hidden states
+
+Stop the trained-probe server and start an Identity probe using the same `MODEL_PATH` and `PROBE_PATH`. The launcher reads the layer IDs from the downloaded config and writes the Identity config to a separate directory.
 
 ```bash
-MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017 \
-PYTHON="$(command -v python)" PORT=31081 \
-PROBE_CKPT="$PWD/probe-work/identity" SAVE_DIR="$PWD/probe-work/dumps" \
+PROBE_CONFIG="$PROBE_PATH/config.json" PROBE_CKPT="$PWD/probe-work/identity" \
+SAVE_DIR="$PWD/probe-work/dumps" PYTHON="$(command -v python)" TP_SIZE=1 EP_SIZE=1 \
 bash scripts/token_probe/launch_identity.sh
 ```
 
-In a second terminal in the same directory, send a short request and verify the saved tensor:
-
-```bash
-python scripts/token_probe/check_identity.py --smoke-only \
-  --url http://127.0.0.1:31081 --checkpoint "$PWD/probe-work/identity" \
-  --save-dir "$PWD/probe-work/dumps" --report "$PWD/probe-work/report.json"
-```
-
-Each request writes `<request-id>.safetensors` to `SAVE_DIR`. Its `scores` tensor has shape `[processed tokens, hidden size × number of selected layers]`. Each row contains the RMS-normalized layer inputs in checkpoint order. Cached prompt tokens are omitted.
+Send the same `/generate` request to the Identity server on port 31080. Each request writes a safetensors file in `SAVE_DIR`. Its `scores` tensor contains one row per processed token, with RMS-normalized layer inputs concatenated in checkpoint order. For Qwen3-0.6B, layers 8, 17, and 26 give 3072 features per token.
 
 ## Get Started
 

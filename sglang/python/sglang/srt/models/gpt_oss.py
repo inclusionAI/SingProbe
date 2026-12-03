@@ -77,6 +77,7 @@ from sglang.srt.models.utils import (
     create_fused_set_kv_buffer_arg,
     enable_fused_set_kv_buffer,
 )
+from sglang.srt.models.token_probe import TokenProbe
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -684,6 +685,7 @@ class GptOssModel(nn.Module):
             self.norm = PPMissingLayer(return_tuple=True)
 
         self.layers_to_capture = []
+        self.token_probe = TokenProbe(config)
 
     def forward(
         self,
@@ -707,6 +709,7 @@ class GptOssModel(nn.Module):
 
         # Capture hidden-state boundaries: boundary 0 is the embedding output,
         # and boundary i + 1 is the output after transformer block i.
+        probe_forward = self.token_probe.begin_forward(forward_batch, hidden_states)
         aux_hidden_states = AuxHiddenStateList()
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
@@ -715,10 +718,12 @@ class GptOssModel(nn.Module):
                     positions,
                     hidden_states,
                     forward_batch,
-                    capture_output=aux_hidden_states.capture
-                    if i in self.layers_to_capture
-                    else None,
+                    capture_output=self.token_probe.layer_input_capture(
+                        i, aux_hidden_states.capture if i in self.layers_to_capture else None
+                    ),
                 )
+        if probe_forward:
+            self.token_probe.finish()
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:
@@ -809,13 +814,17 @@ class GptOssForCausalLM(nn.Module):
             hidden_states, aux_hidden_states = hidden_states
 
         if self.pp_group.is_last_rank:
-            return self.logits_processor(
+            output = self.logits_processor(
                 input_ids,
                 hidden_states,
                 self.lm_head,
                 forward_batch,
                 aux_hidden_states,
             )
+            probe = getattr(self.model, "token_probe", None)
+            if probe is not None and probe.enabled:
+                output.token_probe_scores = probe.last_scores
+            return output
         else:
             return hidden_states
 

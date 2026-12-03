@@ -38,6 +38,7 @@ from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
 from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.platforms import current_platform
+from sglang.srt.models.token_probe import TokenProbe
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import add_prefix, get_bool_env_var, is_cuda, is_hip, is_npu
 
@@ -502,6 +503,7 @@ class Qwen3Model(Qwen2Model):
             decoder_layer_type=Qwen3DecoderLayer,
             alt_stream=alt_stream,
         )
+        self.token_probe = TokenProbe(config, logger=logger)
 
     def forward(
         self,
@@ -520,16 +522,19 @@ class Qwen3Model(Qwen2Model):
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
+        probe_forward = self.token_probe.begin_forward(forward_batch, hidden_states)
         aux_hidden_states = AuxHiddenStateList()
         for i in range(self.start_layer, self.end_layer):
             hidden_states = self.layers[i](
                 positions,
                 hidden_states,
                 forward_batch,
-                capture_output=aux_hidden_states.capture
-                if i in self.layers_to_capture
-                else None,
+                capture_output=self.token_probe.layer_input_capture(
+                    i, aux_hidden_states.capture if i in self.layers_to_capture else None
+                ),
             )
+        if probe_forward:
+            self.token_probe.finish()
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         hidden_states = residual_batch.final_norm(
@@ -623,13 +628,17 @@ class Qwen3ForCausalLM(nn.Module):
 
         if self.pp_group.is_last_rank:
             if not get_embedding:
-                return self.logits_processor(
+                output = self.logits_processor(
                     input_ids,
                     hidden_states,
                     self.lm_head,
                     forward_batch,
                     aux_hidden_states,
                 )
+                probe = getattr(self.model, "token_probe", None)
+                if probe is not None and probe.enabled:
+                    output.token_probe_scores = probe.last_scores
+                return output
             else:
                 return self.pooler(hidden_states, forward_batch)
         else:

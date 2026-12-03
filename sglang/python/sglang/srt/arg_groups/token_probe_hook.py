@@ -13,7 +13,22 @@ def validate_token_probe(server_args: Any) -> None:
 
     architectures = model_config_of(server_args).hf_config.architectures or []
     # DeepseekV41Config rewrites V4.1 to this shared architecture.
+    decoder_architectures = {
+        "LlamaForCausalLM",
+        "Qwen3ForCausalLM",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5ForCausalLM",
+        "Qwen3_5MoeForCausalLM",
+        "Gemma4ForConditionalGeneration",
+        "GptOssForCausalLM",
+        "GlmMoeDsaForCausalLM",
+        "HYV3ForCausalLM",
+        "MiniMaxM2ForCausalLM",
+        "Step3p7ForConditionalGeneration",
+    }
     supported_architectures = {
+        *decoder_architectures,
         "DeepseekV4ForCausalLM",
         "BailingMoeV3ForCausalLM",
         "Qwen4ExpForConditionalGeneration",
@@ -45,15 +60,21 @@ def validate_token_probe(server_args: Any) -> None:
     if cfg.disaggregation_mode != "null":
         raise ValueError("--probe-ckpt does not support disaggregated serving")
 
+    if decoder_architectures.intersection(architectures) and getattr(
+        cfg, "enable_pdmux", False
+    ):
+        raise ValueError(f"Token probes for {architectures} do not support PD multiplexing")
+
     if cfg.speculative_algorithm is None:
         return
 
     if {
+        *decoder_architectures,
         "Qwen4ExpForConditionalGeneration",
         "Glm5NextForConditionalGeneration",
     }.intersection(architectures):
         raise ValueError(
-            "--probe-ckpt for Qwen4Exp and Glm5Next currently requires "
+            f"--probe-ckpt for {architectures} currently requires "
             "non-speculative decoding"
         )
 

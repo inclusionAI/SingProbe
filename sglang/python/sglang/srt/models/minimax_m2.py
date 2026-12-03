@@ -75,6 +75,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
     narrow_padded_param_and_loaded_weight,
 )
+from sglang.srt.models.token_probe import TokenProbe
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -882,12 +883,14 @@ class MiniMaxM2DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+        probe_capture=None,
     ) -> torch.Tensor:
         # Self Attention
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
             capture_gathered=captured_last_layer_outputs,
+            capture=probe_capture,
         )
         if not forward_batch.forward_mode.is_idle():
             hidden_states = self.self_attn(
@@ -953,6 +956,7 @@ class MiniMaxM2Model(nn.Module):
 
         # For EAGLE3 support
         self.layers_to_capture = []
+        self.token_probe = TokenProbe(config)
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -977,8 +981,9 @@ class MiniMaxM2Model(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
+        probe_forward = self.token_probe.begin_forward(forward_batch, hidden_states)
         aux_hidden_states = AuxHiddenStateList()
-        if forward_batch.can_run_tbo:
+        if forward_batch.can_run_tbo and not self.token_probe.enabled:
             hidden_states = model_forward_stages(
                 layers=self.layers,
                 enable_tbo=True,
@@ -999,11 +1004,14 @@ class MiniMaxM2Model(nn.Module):
                         positions=positions,
                         forward_batch=forward_batch,
                         hidden_states=hidden_states,
+                        probe_capture=self.token_probe.layer_input_capture(i),
                         captured_last_layer_outputs=aux_hidden_states
                         if i in self.layers_to_capture
                         else None,
                     )
 
+        if probe_forward:
+            self.token_probe.finish()
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         hidden_states = residual_batch.final_norm(
@@ -1104,9 +1112,13 @@ class MiniMaxM2ForCausalLM(nn.Module):
             hidden_states, aux_hidden_states = hidden_states
 
         if self.pp_group.is_last_rank:
-            return self.logits_processor(
+            output = self.logits_processor(
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
+            probe = getattr(self.model, "token_probe", None)
+            if probe is not None and probe.enabled:
+                output.token_probe_scores = probe.last_scores
+            return output
         else:
             return hidden_states
 

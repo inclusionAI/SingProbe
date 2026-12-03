@@ -208,6 +208,7 @@ from sglang.srt.models.deepseek_common.utils import (
     tiny_router_gemm_max_tokens,
 )
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+from sglang.srt.models.token_probe import TokenProbe
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     attention_backends,
@@ -2802,12 +2803,14 @@ class DeepseekV2DecoderLayer(nn.Module):
         prev_topk_indices: Optional[torch.Tensor] = None,
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
         next_full_attention_layer_id: Optional[int] = None,
+        probe_capture=None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
             capture_gathered=captured_last_layer_outputs,
+            capture=probe_capture,
             quant_format=self._resolve_gfx95_quant_format(),
         )
 
@@ -3080,6 +3083,7 @@ class DeepseekV2Model(nn.Module):
             ),
             label="DeepSeek-V3/GLM",
         )
+        self.token_probe = TokenProbe(config)
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
@@ -3161,9 +3165,10 @@ class DeepseekV2Model(nn.Module):
                 positions=positions,
             )
 
+        probe_forward = self.token_probe.begin_forward(forward_batch, hidden_states)
         normal_start_layer = self.start_layer
         normal_end_layer = self.end_layer
-        if forward_batch.can_run_tbo:
+        if forward_batch.can_run_tbo and not self.token_probe.enabled:
             if (
                 self.first_k_dense_replace > normal_start_layer
                 and self.first_k_dense_replace < normal_end_layer
@@ -3190,6 +3195,7 @@ class DeepseekV2Model(nn.Module):
                     gemm_output_zero_allocator,
                     llama_4_scaling,
                     prev_topk_indices=index_topk_share.topk_indices,
+                    probe_capture=self.token_probe.layer_input_capture(i),
                     captured_last_layer_outputs=aux_hidden_states
                     if i in self.layers_to_capture
                     else None,
@@ -3209,6 +3215,8 @@ class DeepseekV2Model(nn.Module):
                 zero_allocator=zero_allocator,
             )
 
+        if probe_forward:
+            self.token_probe.finish()
         if not self.pp_group.is_last_rank:
             proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
             if (
@@ -3419,9 +3427,13 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             hidden_states, aux_hidden_states = hidden_states
 
         if self.pp_group.is_last_rank:
-            return self.logits_processor(
+            output = self.logits_processor(
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
+            probe = getattr(self.model, "token_probe", None)
+            if probe is not None and probe.enabled:
+                output.token_probe_scores = probe.last_scores
+            return output
         else:
             return hidden_states
 

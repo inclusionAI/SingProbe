@@ -72,6 +72,7 @@ from sglang.srt.models.gemma3_causal import Gemma3MLP, Gemma3TextScaledWordEmbed
 from sglang.srt.models.utils import (
     create_fused_set_kv_buffer_arg,
 )
+from sglang.srt.models.token_probe import TokenProbe
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.utils import add_prefix, make_pp_layers
 
@@ -946,6 +947,11 @@ class Gemma4TextModel(PreTrainedModel):
             self.norm = PPMissingLayer()
         self.layers_to_capture = []
         self.post_init()
+        self.token_probe = TokenProbe(config)
+        # The outer HF wrapper calls post_init after constructing this backbone.
+        # Its RMSNorm initializer must preserve the exported probe weights.
+        for module in self.token_probe.modules():
+            module._is_hf_initialized = True
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
@@ -1056,6 +1062,7 @@ class Gemma4TextModel(PreTrainedModel):
             # pipeline; non-PLE models simply omit the key.
             per_layer_inputs = pp_proxy_tensors.tensors.get("per_layer_inputs", None)
 
+        probe_forward = self.token_probe.begin_forward(forward_batch, hidden_states)
         aux_hidden_states = AuxHiddenStateList()
         num_layers = self.config.num_hidden_layers
 
@@ -1069,12 +1076,15 @@ class Gemma4TextModel(PreTrainedModel):
                 hidden_states=hidden_states,
                 per_layer_input=per_layer_input,
                 forward_batch=forward_batch,
-                capture_output=aux_hidden_states.capture
-                if layer_idx in self.layers_to_capture
-                else None,
+                capture_output=self.token_probe.layer_input_capture(
+                    layer_idx,
+                    aux_hidden_states.capture if layer_idx in self.layers_to_capture else None,
+                ),
                 **kwargs,
             )
 
+        if probe_forward:
+            self.token_probe.finish()
         if not self.pp_group.is_last_rank:
             # Each layer writes the whole stream at its FFN exit, so it goes as
             # hidden_states alone. cuda_graph_runner allocates a fixed PP-proxy

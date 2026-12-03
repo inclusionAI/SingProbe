@@ -1860,8 +1860,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ) -> dict:
         """Coalesce multiple incremental streaming chunks into one.
 
-        Both text and output_ids are incremental deltas, so we concatenate them;
-        all other fields (meta_info, etc.) are taken from the last chunk.
+        Concatenate text, output IDs and per-token metadata in emission order.
+        The last chunk supplies the request-level metadata.
         """
         if len(out_list) >= 20:
             logger.warning(
@@ -1879,6 +1879,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             meta_info_list = [chunk["meta_info"] for chunk in out_list]
             meta_info = dict(meta_info_list[-1])
             incremental_streaming_keys = set(_INCREMENTAL_STREAMING_META_INFO_KEYS)
+            # Probe rows arrive as deltas from the scheduler; only concatenate them.
+            incremental_streaming_keys.add("token_probe_probs")
             if customized_info_keys is not None:
                 incremental_streaming_keys.update(customized_info_keys)
             for key in incremental_streaming_keys:

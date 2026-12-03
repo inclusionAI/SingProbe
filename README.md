@@ -64,7 +64,7 @@ pip install transformers safetensors pyyaml numpy tqdm
 
 ### 2. Token-probe-patched SGLang (required)
 
-For DeepSeek-V4.1-Flash, Ling-3.1-flash, Qwen3.8-Flash-Next, and GLM-5.3-Flash, install the bundled implementation from the SingProbe repository root in a Linux CUDA environment with Python 3.12 and a Rust toolchain.
+For token-probe inference, install the bundled implementation from the SingProbe repository root in a Linux CUDA environment with Python 3.12 and a Rust toolchain. The [SGLang quickstart](sglang/README.md#token-probe-inference) lists the base models and the layers used by each Identity example.
 
 ```bash
 python -m pip install ./sglang/python

@@ -657,7 +657,12 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 "You must specify exactly one of input_ids or inputs_embeds"
             )
 
-        if envs.SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION.get():
+        # Gemma uses one-based RoPE positions. Probe KV slots use the batch's
+        # original zero-based positions in the request-to-token table.
+        if (
+            self.language_model.token_probe.enabled
+            or envs.SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION.get()
+        ):
             positions = positions + 1
         else:
             positions += 1
@@ -724,13 +729,17 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         head = (
             self.language_model.embed_tokens if self.lm_head_is_tied else self.lm_head
         )
-        return self.logits_processor(
+        output = self.logits_processor(
             input_ids,
             hidden_states,
             head,
             forward_batch,
             aux_hidden_states,
         )
+        probe = getattr(self.language_model, "token_probe", None)
+        if probe is not None and probe.enabled:
+            output.token_probe_scores = probe.last_scores
+        return output
 
     def tie_weights(self, recompute_mapping=False):
         # Under PP, embed_tokens (first rank) and lm_head (last rank) live on
@@ -1075,7 +1084,11 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                                 loaded_params=loaded_params,
                             )
                         loaded_params.add(name)
-        unloaded_params = params_dict.keys() - loaded_params
+        # The probe loads its weights from its own checkpoint.
+        unloaded_params = {
+            name for name in params_dict.keys() - loaded_params
+            if not name.startswith("language_model.token_probe.")
+        }
         if unloaded_params:
             param_names = set(dict(self.named_parameters()).keys())
             buckets = {

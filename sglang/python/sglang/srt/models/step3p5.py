@@ -47,6 +47,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.token_probe import TokenProbe
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     add_prefix,
@@ -541,8 +542,10 @@ class Step3p5DecoderLayer(nn.Module):
 
     @staticmethod
     def _is_moe_layer(config: Step3p5Config, layer_id: int) -> bool:
-        moe_layers_set = {int(x) for x in config.moe_layers_enum.split(",")}
-        return layer_id in moe_layers_set
+        layers = config.moe_layers_enum
+        if isinstance(layers, str):
+            layers = [int(i) for i in layers.split(",") if i.strip()]
+        return layer_id in layers
 
     def forward(
         self,
@@ -550,10 +553,14 @@ class Step3p5DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         post_residual_addition: Optional[torch.Tensor] = None,
+        capture_output=None,
     ) -> torch.Tensor:
         # Self Attention
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, post_residual_addition=post_residual_addition
+            hidden_states,
+            forward_batch,
+            post_residual_addition=post_residual_addition,
+            capture=capture_output,
         )
         if hidden_states.shape[0] != 0:
             hidden_states = self.self_attn(
@@ -623,6 +630,7 @@ class Step3p5Model(nn.Module):
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer(return_tuple=True)
+        self.token_probe = TokenProbe(config)
 
     def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
         if hasattr(self.config, "scale_emb"):
@@ -653,10 +661,16 @@ class Step3p5Model(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
+        probe_forward = self.token_probe.begin_forward(forward_batch, hidden_states)
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
-            hidden_states = layer(positions, hidden_states, forward_batch)
+            hidden_states = layer(
+                positions, hidden_states, forward_batch,
+                capture_output=self.token_probe.layer_input_capture(i),
+            )
             # break
+        if probe_forward:
+            self.token_probe.finish()
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:
@@ -773,13 +787,17 @@ class Step3p5ForCausalLM(nn.Module):
         )
 
         if self.pp_group.is_last_rank:
-            return self.logits_processor(
+            output = self.logits_processor(
                 input_ids,
                 hidden_states,
                 self.lm_head,
                 forward_batch,
                 hidden_states_before_norm=hidden_states_before_norm,
             )
+            probe = getattr(self.model, "token_probe", None)
+            if probe is not None and probe.enabled:
+                output.token_probe_scores = probe.last_scores
+            return output
         else:
             return hidden_states
 
@@ -933,7 +951,7 @@ class Step3p5ForCausalLM(nn.Module):
         print_params = {
             p
             for p in set(params_dict.keys()) - loaded_params
-            if "blockscale_swizzled" not in p
+            if "blockscale_swizzled" not in p and not p.startswith("model.token_probe.")
         }
         assert len(print_params) == 0, f"Some parameters are not loaded: {print_params}"
 

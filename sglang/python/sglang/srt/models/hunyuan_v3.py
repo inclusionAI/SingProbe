@@ -41,6 +41,7 @@ from sglang.srt.managers.schedule_batch import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.token_probe import TokenProbe
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
@@ -470,6 +471,7 @@ class HYV3Model(nn.Module):
             ]
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.token_probe = TokenProbe(config)
 
     @torch.no_grad()
     def forward(
@@ -484,11 +486,16 @@ class HYV3Model(nn.Module):
         else:
             hidden_states = input_embeds
         residual = None
-        for layer in self.layers:
+        probe_forward = self.token_probe.begin_forward(forward_batch, hidden_states)
+        for i, layer in enumerate(self.layers):
+            if probe_forward:
+                self.token_probe.capture(layer_id=i, hidden_states=hidden_states, residual=residual)
             hidden_states, residual = layer(
                 positions, hidden_states, forward_batch, residual
             )
 
+        if probe_forward:
+            self.token_probe.finish()
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
 
@@ -524,9 +531,13 @@ class HYV3ForCausalLM(nn.Module):
         input_embeds: torch.Tensor = None,
     ) -> torch.Tensor:
         hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
-        return self.logits_processor(
+        output = self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
+        probe = getattr(self.model, "token_probe", None)
+        if probe is not None and probe.enabled:
+            output.token_probe_scores = probe.last_scores
+        return output
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

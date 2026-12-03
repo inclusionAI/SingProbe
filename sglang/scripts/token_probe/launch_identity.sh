@@ -8,16 +8,35 @@ PYTHON="${PYTHON:-$ROOT/.venv-token-probe/bin/python}"
 export MODEL_PATH PROBE_CKPT SAVE_DIR
 mkdir -p "$PROBE_CKPT" "$SAVE_DIR"
 "$PYTHON" - <<'PY'
-import json, os
+import json
+import os
 from pathlib import Path
-config=json.loads((Path(os.environ['MODEL_PATH'])/'config.json').read_text())
-text=config.get('text_config', config)
-layers=json.loads(os.environ.get('LAYER_IDS', '[0,14,39]'))
-assert all(0 <= i < text['num_hidden_layers'] for i in layers)
-probe={'model_type':'sing_probe_identity','hidden_size':text['hidden_size'],
-       'base_model_layer_ids':layers,'num_labels':10}
-(Path(os.environ['PROBE_CKPT'])/'config.json').write_text(json.dumps(probe,indent=2)+'\n')
-print('Identity probe:',probe,flush=True)
+
+base = json.loads((Path(os.environ["MODEL_PATH"]) / "config.json").read_text())
+text = base.get("text_config", base)
+target = Path(os.environ["PROBE_CKPT"]) / "config.json"
+if target.exists() and json.loads(target.read_text()).get("model_type") != "sing_probe_identity":
+    raise SystemExit(f"Use a scratch directory for PROBE_CKPT; {target} contains a trained probe")
+
+if os.environ.get("PROBE_CONFIG"):
+    reference = json.loads(Path(os.environ["PROBE_CONFIG"]).read_text())
+    if reference["hidden_size"] != text["hidden_size"]:
+        raise SystemExit("PROBE_CONFIG and MODEL_PATH have different hidden sizes")
+    layers = reference["base_model_layer_ids"]
+else:
+    layers = json.loads(os.environ.get("LAYER_IDS", "[0,14,39]"))
+if not isinstance(layers, list) or not layers or not all(
+    type(i) is int and 0 <= i < text["num_hidden_layers"] for i in layers
+) or len(set(layers)) != len(layers):
+    raise SystemExit(f"Invalid probe layers for this base model: {layers!r}")
+probe = {
+    "model_type": "sing_probe_identity",
+    "hidden_size": text["hidden_size"],
+    "base_model_layer_ids": layers,
+    "num_labels": 10,
+}
+target.write_text(json.dumps(probe, indent=2) + "\n")
+print("Identity probe:", probe, flush=True)
 PY
 export PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1

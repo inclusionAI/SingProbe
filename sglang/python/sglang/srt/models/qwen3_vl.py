@@ -1665,13 +1665,17 @@ class Qwen3VLForConditionalGeneration(nn.Module):
 
         if self.pp_group.is_last_rank:
             if not get_embedding:
-                return self.logits_processor(
+                output = self.logits_processor(
                     input_ids,
                     hidden_states,
                     self.lm_head,
                     forward_batch,
                     aux_hidden_states,
                 )
+                probe = getattr(self.model, "token_probe", None)
+                if probe is not None and probe.enabled:
+                    output.token_probe_scores = probe.last_scores
+                return output
             else:
                 return self.pooler(hidden_states, forward_batch)
         else:

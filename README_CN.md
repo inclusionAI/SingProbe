@@ -64,7 +64,7 @@ pip install transformers safetensors pyyaml numpy tqdm
 
 ### 2. 带 token probe 补丁的 SGLang（必需）
 
-使用 DeepSeek-V4.1-Flash、Ling-3.1-flash、Qwen3.8-Flash-Next 或 GLM-5.3-Flash 时，请在具备 Python 3.12 和 Rust 工具链的 Linux CUDA 环境中，从 SingProbe 根目录安装内置版本。
+运行 token-probe 推理时，请在具备 Python 3.12 和 Rust 工具链的 Linux CUDA 环境中，从 SingProbe 根目录安装内置版本。支持的底座和各 Identity 示例的采集层见 [SGLang 推理说明](sglang/README.md#token-probe-inference)。
 
 ```bash
 python -m pip install ./sglang/python
